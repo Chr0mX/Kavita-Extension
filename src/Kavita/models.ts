@@ -1,8 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright © 2026 Kavita Extension Contributors */
 
-import type { Tag } from "@paperback/types";
-
 // Kavita publication status codes mapped to human readable strings.
 export const KAVITA_PUBLICATION_STATUS: Record<number, string> = {
   0: "Ongoing",
@@ -12,20 +10,70 @@ export const KAVITA_PUBLICATION_STATUS: Record<number, string> = {
   4: "Ended",
 };
 
-// Kavita person role ids mapped to the field names used by the Series filter endpoints.
-export const KAVITA_PERSON_ROLES: Record<number, string> = {
-  1: "other",
-  2: "artist",
-  3: "writers", // /Series/all uses 'writers' instead of 'writer'
-  4: "penciller",
-  5: "inker",
-  6: "colorist",
-  7: "letterer",
-  8: "coverArtist",
-  9: "editor",
-  10: "publisher",
-  11: "character",
-  12: "translators", // /Series/all uses 'translators' instead of 'translator'
+// Kavita's PersonRole ids, each with the series filter field that searches it.
+export const KAVITA_PERSON_ROLES = [
+  { role: 3, label: "Writer", field: 17 },
+  { role: 4, label: "Penciller", field: 16 },
+  { role: 5, label: "Inker", field: 15 },
+  { role: 6, label: "Colorist", field: 14 },
+  { role: 7, label: "Letterer", field: 13 },
+  { role: 8, label: "Cover Artist", field: 12 },
+  { role: 9, label: "Editor", field: 11 },
+  { role: 10, label: "Publisher", field: 10 },
+  { role: 11, label: "Character", field: 9 },
+  { role: 12, label: "Translator", field: 8 },
+  { role: 13, label: "Imprint", field: 29 },
+  { role: 14, label: "Team", field: 30 },
+  { role: 15, label: "Location", field: 31 },
+] as const;
+
+// Values of the enums used by Kavita's series filter.
+export const FILTER_FIELD = { seriesName: 1, tags: 6, genres: 18, libraries: 19 } as const;
+export const COMPARISON = { equal: 0, contains: 5, matches: 7, notContains: 8 } as const;
+export const COMBINATION = { or: 0, and: 1 } as const;
+export const SORT_FIELD = { sortName: 1 } as const;
+
+// Book (2) and Light Novel (4) libraries are EPUB/text and cannot be rendered
+// by Paperback's image reader.
+export const UNSUPPORTED_LIBRARY_TYPES: readonly number[] = [2, 4];
+
+export type FilterStatement = { field: number; comparison: number; value: string };
+
+export type SeriesFilter = {
+  statements: FilterStatement[];
+  combination: number;
+  sortOptions?: { sortField: number; isAscending: boolean };
+  limitTo: number;
+};
+
+export type KavitaLibrary = { id: number; name: string; type: number };
+
+// The parts of SeriesDto, GroupedSeriesDto and SearchResultDto that are used.
+export type KavitaSeries = {
+  id?: number;
+  seriesId?: number;
+  name?: string;
+  seriesName?: string;
+  sortName?: string;
+  originalName?: string;
+  localizedName?: string;
+  libraryId?: number;
+  userRating?: number;
+  pages?: number;
+  pagesRead?: number;
+};
+
+export type KavitaMetadataItem = { id: number; title: string };
+export type KavitaPerson = { id: number; name: string };
+
+export type KavitaSeriesMetadata = {
+  summary?: string;
+  ageRating?: number;
+  publicationStatus?: number;
+  genres?: KavitaMetadataItem[];
+  tags?: KavitaMetadataItem[];
+  writers?: KavitaPerson[];
+  pencillers?: KavitaPerson[];
 };
 
 // Stored, non secure source options.
@@ -38,6 +86,8 @@ export type KavitaOptions = {
   enableRecursiveSearch: boolean;
 };
 
+export const MAX_PAGE_SIZE = 100;
+
 export const DEFAULT_OPTIONS: KavitaOptions = {
   pageSize: 40,
   showOnDeck: true,
@@ -49,73 +99,28 @@ export const DEFAULT_OPTIONS: KavitaOptions = {
   enableRecursiveSearch: false,
 };
 
-// Securely stored credentials and derived authentication material.
+// Securely stored connection details. The password is never stored.
 export type KavitaCredentials = {
   // Normalized base server URL, e.g. "https://demo.kavitareader.com".
   serverUrl: string;
   username: string;
-  password: string;
-  // API key returned by /Account/login, used for image URLs and token issuance.
+  // Kavita auth key: sent as a header, and as a query parameter on image URLs.
   apiKey: string;
 };
 
 // Subset of Kavita's UserDto returned by /Account/login.
 export type KavitaUserDto = {
   username?: string;
-  email?: string;
-  token?: string;
-  refreshToken?: string;
-  apiKey?: string;
+  apiKey?: string | null;
+  // Kavita 0.8.9 leaves apiKey empty on login and lists the keys here instead.
+  authKeys?: { name: string; key: string }[];
+  kavitaVersion?: string;
 };
 
 // Search metadata flowing between the advanced search form and getSearchResults.
 export type KavitaSearchMetadata = {
   page?: number;
-  // Tag ids selected in the advanced search form, encoded as "<group>-<id>".
+  // Tag ids selected in the advanced search form: "genres-<id>", "tags-<id>"
+  // or "people-<role>.<id>".
   includedTags?: string[];
 };
-
-// Discover/search pagination metadata.
-export type KavitaPageMetadata = {
-  page: number;
-};
-
-export const SORT_FIELD = {
-  sortName: 1,
-} as const;
-
-// Helper to build a Paperback Tag from a Kavita metadata entry.
-export function createTag(id: string, title: string): Tag {
-  return { id, title };
-}
-
-// Simple in memory cache with a 3 minute TTL, ported from the v0.8 CacheManager.
-export class CacheManager {
-  private cachedData: Record<number, { time: number; data: unknown }> = {};
-
-  private getHash(str: string): number {
-    let hash = 0;
-    for (let i = 0; i < str.length; i++) {
-      hash = (hash << 5) - hash + str.charCodeAt(i);
-      hash |= 0; // Convert to 32bit integer
-    }
-    return hash;
-  }
-
-  get<T>(key: string): T | undefined {
-    const now = Date.now();
-    // Drop entries older than 180 seconds.
-    for (const [hash, value] of Object.entries(this.cachedData)) {
-      if (now - value.time >= 180 * 1000) {
-        delete this.cachedData[Number(hash)];
-      }
-    }
-    return this.cachedData[this.getHash(key)]?.data as T | undefined;
-  }
-
-  set(key: string, data: unknown): void {
-    const hash = this.getHash(key);
-    const time = this.cachedData[hash]?.time ?? Date.now();
-    this.cachedData[hash] = { time, data };
-  }
-}

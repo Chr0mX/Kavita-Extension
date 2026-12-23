@@ -14,16 +14,30 @@ import {
   type TagSection,
 } from "@paperback/types";
 
-import { AuthError, login } from "./auth";
-import { DEFAULT_OPTIONS, type KavitaOptions, type KavitaSearchMetadata } from "./models";
-import { apiPost } from "./requests";
-import { getCredentials, getOptions, setOption } from "./settings";
+import { login } from "./auth";
+import {
+  DEFAULT_OPTIONS,
+  MAX_PAGE_SIZE,
+  type KavitaOptions,
+  type KavitaSearchMetadata,
+} from "./models";
+import { apiGet, apiPost, KavitaError } from "./requests";
+import {
+  clearCredentials,
+  getCredentials,
+  getOptions,
+  isConfigured,
+  normalizeServerUrl,
+  setOption,
+} from "./settings";
+
+const isPlainHttp = (url: string) => /^http:\/\//i.test(url.trim());
 
 // Server connection + source option settings.
 export class SettingsForm extends Form {
   private serverUrl: string;
   private username: string;
-  private password: string;
+  private password = "";
   private options: KavitaOptions;
   private status = "";
 
@@ -32,11 +46,12 @@ export class SettingsForm extends Form {
     const credentials = getCredentials();
     this.serverUrl = credentials.serverUrl;
     this.username = credentials.username;
-    this.password = credentials.password;
     this.options = getOptions();
   }
 
   override getSections() {
+    const signedIn = isConfigured() ? getCredentials() : undefined;
+
     return [
       Section("demo", [
         LabelRow("demoInfo", {
@@ -63,10 +78,31 @@ export class SettingsForm extends Form {
           isSecureEntry: true,
           onValueChange: Application.Selector(this as SettingsForm, "setPassword"),
         }),
+        ...(isPlainHttp(this.serverUrl)
+          ? [
+              LabelRow("insecure", {
+                title: "Connection Is Not Encrypted",
+                subtitle:
+                  "With plain HTTP, others on the network can read your password and API key.",
+              }),
+            ]
+          : []),
         ButtonRow("login", {
           title: "Log In / Test Connection",
           onSelect: Application.Selector(this as SettingsForm, "handleLogin"),
         }),
+        ...(signedIn
+          ? [
+              LabelRow("account", {
+                title: "Signed In",
+                subtitle: `${signedIn.username} at ${signedIn.serverUrl}`,
+              }),
+              ButtonRow("logout", {
+                title: "Log Out",
+                onSelect: Application.Selector(this as SettingsForm, "handleLogout"),
+              }),
+            ]
+          : []),
         ...(this.status ? [LabelRow("status", { title: "Status", subtitle: this.status })] : []),
       ]),
 
@@ -109,7 +145,10 @@ export class SettingsForm extends Form {
   }
 
   async setServerUrl(value: string): Promise<void> {
+    const wasPlainHttp = isPlainHttp(this.serverUrl);
     this.serverUrl = value;
+    // Show or hide the warning before the password is sent.
+    if (wasPlainHttp !== isPlainHttp(value)) this.reloadForm();
   }
 
   async setUsername(value: string): Promise<void> {
@@ -121,39 +160,66 @@ export class SettingsForm extends Form {
   }
 
   async handleLogin(): Promise<void> {
-    if (!this.serverUrl || !this.username || !this.password) {
+    const saved = getCredentials();
+    // Already signed in to this account, so there is only the connection to test.
+    const testOnly =
+      !this.password &&
+      isConfigured() &&
+      this.username === saved.username &&
+      normalizeServerUrl(this.serverUrl) === saved.serverUrl;
+
+    if (!testOnly && (!this.serverUrl || !this.username || !this.password)) {
       this.status = "Please fill in the server URL, username and password.";
       this.reloadForm();
       return;
     }
     try {
-      const user = await login(this.serverUrl, this.username, this.password);
-      this.status = `Logged in successfully as ${user.username ?? this.username}.`;
+      if (testOnly) {
+        await apiGet("/Library/libraries");
+        this.status = "Connection successful.";
+      } else {
+        const user = await login(this.serverUrl, this.username, this.password);
+        this.status = `Logged in successfully as ${user.username ?? this.username}.`;
+        this.serverUrl = getCredentials().serverUrl;
+        this.password = "";
+        Application.invalidateDiscoverSections();
+      }
     } catch (error) {
       this.status =
-        error instanceof AuthError ? error.message : "Login failed due to an unexpected error.";
+        error instanceof KavitaError ? error.message : "Login failed due to an unexpected error.";
     }
     this.reloadForm();
   }
 
+  async handleLogout(): Promise<void> {
+    clearCredentials();
+    this.username = "";
+    this.password = "";
+    this.status = "Signed out.";
+    Application.invalidateDiscoverSections();
+    this.reloadForm();
+  }
+
+  private saveHomeOption<K extends keyof KavitaOptions>(key: K, value: KavitaOptions[K]): void {
+    this.options[key] = value;
+    setOption(key, value);
+    Application.invalidateDiscoverSections();
+  }
+
   async setShowOnDeck(value: boolean): Promise<void> {
-    this.options.showOnDeck = value;
-    setOption("showOnDeck", value);
+    this.saveHomeOption("showOnDeck", value);
   }
 
   async setShowRecentlyUpdated(value: boolean): Promise<void> {
-    this.options.showRecentlyUpdated = value;
-    setOption("showRecentlyUpdated", value);
+    this.saveHomeOption("showRecentlyUpdated", value);
   }
 
   async setShowNewlyAdded(value: boolean): Promise<void> {
-    this.options.showNewlyAdded = value;
-    setOption("showNewlyAdded", value);
+    this.saveHomeOption("showNewlyAdded", value);
   }
 
   async setExcludeUnsupportedLibrary(value: boolean): Promise<void> {
-    this.options.excludeUnsupportedLibrary = value;
-    setOption("excludeUnsupportedLibrary", value);
+    this.saveHomeOption("excludeUnsupportedLibrary", value);
   }
 
   async setEnableRecursiveSearch(value: boolean): Promise<void> {
@@ -163,9 +229,11 @@ export class SettingsForm extends Form {
 
   async setPageSize(value: string): Promise<void> {
     const parsed = parseInt(value, 10);
-    const pageSize = Number.isNaN(parsed) || parsed <= 0 ? DEFAULT_OPTIONS.pageSize : parsed;
-    this.options.pageSize = pageSize;
-    setOption("pageSize", pageSize);
+    const pageSize =
+      Number.isNaN(parsed) || parsed <= 0
+        ? DEFAULT_OPTIONS.pageSize
+        : Math.min(parsed, MAX_PAGE_SIZE);
+    this.saveHomeOption("pageSize", pageSize);
   }
 }
 
@@ -198,7 +266,7 @@ export class KavitaAdvancedSearchForm extends AdvancedSearchForm {
           value: this.genres,
           options: this.genresSection.tags,
           minItemCount: 0,
-          maxItemCount: this.genresSection.tags.length,
+          maxItemCount: Math.max(1, this.genresSection.tags.length),
           onValueChange: Application.Selector(this as KavitaAdvancedSearchForm, "handleGenres"),
         }),
       ]),
@@ -208,7 +276,7 @@ export class KavitaAdvancedSearchForm extends AdvancedSearchForm {
           value: this.tags,
           options: this.tagsSection.tags,
           minItemCount: 0,
-          maxItemCount: this.tagsSection.tags.length,
+          maxItemCount: Math.max(1, this.tagsSection.tags.length),
           onValueChange: Application.Selector(this as KavitaAdvancedSearchForm, "handleTags"),
         }),
       ]),
@@ -218,7 +286,7 @@ export class KavitaAdvancedSearchForm extends AdvancedSearchForm {
           value: this.people,
           options: this.peopleSection.tags,
           minItemCount: 0,
-          maxItemCount: this.peopleSection.tags.length,
+          maxItemCount: Math.max(1, this.peopleSection.tags.length),
           onValueChange: Application.Selector(this as KavitaAdvancedSearchForm, "handlePeople"),
         }),
       ]),
@@ -243,7 +311,7 @@ export class KavitaAdvancedSearchForm extends AdvancedSearchForm {
 }
 
 type ProgressFormState = {
-  libraryId: string;
+  title: string;
   pagesRead: number;
   pages: number;
   rating: number;
@@ -255,6 +323,8 @@ type ProgressFormState = {
 export class KavitaProgressManagementForm extends Form {
   private rating: number;
   private review: string;
+  private status = "";
+  private saving: Promise<void> = Promise.resolve();
 
   constructor(
     private mangaId: string,
@@ -268,8 +338,7 @@ export class KavitaProgressManagementForm extends Form {
   override getSections() {
     return [
       Section("info", [
-        LabelRow("seriesId", { title: "Series ID", value: this.mangaId }),
-        LabelRow("libraryId", { title: "Library ID", value: this.state.libraryId }),
+        LabelRow("series", { title: "Series", subtitle: this.state.title }),
         LabelRow("pagesRead", {
           title: "Pages Read",
           value: `${this.state.pagesRead} / ${this.state.pages}`,
@@ -290,25 +359,38 @@ export class KavitaProgressManagementForm extends Form {
           value: this.review,
           onValueChange: Application.Selector(this as KavitaProgressManagementForm, "setReview"),
         }),
+        ...(this.status ? [LabelRow("status", { title: "Status", subtitle: this.status })] : []),
       ]),
     ];
   }
 
   async setRating(value: number): Promise<void> {
     this.rating = value;
-    await this.persist();
+    await this.save("/Rating/series", { userRating: value });
   }
 
   async setReview(value: string): Promise<void> {
     this.review = value;
-    await this.persist();
+    await this.save("/Review/series", { body: value });
   }
 
-  private async persist(): Promise<void> {
-    await apiPost("/Series/update-rating", {
-      seriesId: parseInt(this.mangaId, 10),
-      userRating: this.rating,
-      userReview: this.review,
-    });
+  // One at a time, so that an older edit cannot land after a newer one.
+  private save(path: string, fields: Record<string, unknown>): Promise<void> {
+    this.saving = this.saving.then(() => this.send(path, fields));
+    return this.saving;
+  }
+
+  private async send(path: string, fields: Record<string, unknown>): Promise<void> {
+    let status = "";
+    try {
+      await apiPost(path, { seriesId: parseInt(this.mangaId, 10), ...fields });
+    } catch (error) {
+      status = `Not saved. ${error instanceof KavitaError ? error.message : String(error)}`;
+    }
+    // Reloading on every keystroke would disturb typing, so only when needed.
+    if (status !== this.status) {
+      this.status = status;
+      this.reloadForm();
+    }
   }
 }

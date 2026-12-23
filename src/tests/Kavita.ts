@@ -2,8 +2,8 @@ import { type TestLogger } from "@paperback/types";
 
 import { login } from "../Kavita/auth.js";
 import { Kavita } from "../Kavita/main.js";
-import { isAuthRequest } from "../Kavita/network.js";
 import sourceInfo from "../Kavita/pbconfig.js";
+import { registerOfflineTests } from "./offline.js";
 import { TestSuite, registerDefaultTests } from "./suite.js";
 
 // Public Kavita demo server used for end to end tests.
@@ -13,44 +13,37 @@ const DEMO_PASSWORD = "Demouser64";
 
 export async function runTests(logger: TestLogger) {
   const suite = new TestSuite("Kavita tests", logger);
+  const signInToDemo = async () => {
+    await login(DEMO_URL, DEMO_USER, DEMO_PASSWORD);
+  };
 
   await Kavita.initialise();
+  registerOfflineTests(suite);
+
+  // The demo server is outside this repository's control (it can be down or
+  // behind a bot check), so its tests run only when it can be signed in to.
   try {
-    await login(DEMO_URL, DEMO_USER, DEMO_PASSWORD);
-  } catch (error) {
-    logger.log("login-error", String(error));
-  }
+    await signInToDemo();
+    // The offline tests replace the stored session, so sign in again.
+    suite.test("sign in to the demo server", signInToDemo);
 
-  registerDefaultTests(suite, Kavita, sourceInfo, {
-    searchResultsProviding: {
-      getSearchResults: [{ title: "a" }, undefined, undefined],
-    },
-  });
+    registerDefaultTests(suite, Kavita, sourceInfo, {
+      searchResultsProviding: {
+        getSearchResults: [{ title: "a" }, undefined, undefined],
+      },
+    });
 
-  // Exercise every discover section (On Deck / Recently Added / Recently
-  // Updated / per-library) to ensure none of them error.
-  suite.test("getDiscoverSectionItems", async () => {
-    const sections = await Kavita.getDiscoverSections();
-    for (const section of sections) {
-      await Kavita.getDiscoverSectionItems(section, undefined);
-    }
-  });
-
-  // Auth endpoints must bypass the interceptor, or token acquisition recurses.
-  suite.test("auth requests bypass interceptor", async () => {
-    const base = "https://host/api";
-    const expectations: [string, boolean][] = [
-      [`${base}/Account/login`, true],
-      [`${base}/Plugin/authenticate?apiKey=abc&pluginName=x`, true],
-      [`${base}/Library/libraries`, false],
-      [`${base}/Series/1?next=/Account/login`, false],
-    ];
-    for (const [url, expected] of expectations) {
-      if (isAuthRequest(url) !== expected) {
-        throw new Error(`isAuthRequest(${url}) should be ${expected}`);
+    // Exercise every discover section (On Deck / Recently Added / Recently
+    // Updated / per-library) to ensure none of them error.
+    suite.test("getDiscoverSectionItems", async () => {
+      const sections = await Kavita.getDiscoverSections();
+      for (const section of sections) {
+        await Kavita.getDiscoverSectionItems(section, undefined);
       }
-    }
-  });
+    });
+  } catch (error) {
+    logger.log("skipped", `Demo server tests skipped: ${String(error)}`);
+  }
 
   await suite.run();
 }

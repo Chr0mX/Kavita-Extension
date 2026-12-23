@@ -24,58 +24,47 @@ import {
   type TrackedMangaChapterReadAction,
 } from "@paperback/types";
 
-import { isServerAvailable } from "./auth";
+import { buildChapterEntries, furthestRead, kavitaDate, type KavitaVolume } from "./chapters";
 import { KavitaAdvancedSearchForm, KavitaProgressManagementForm, SettingsForm } from "./forms";
-import { CacheManager, KAVITA_PUBLICATION_STATUS, type KavitaSearchMetadata } from "./models";
-import { KavitaInterceptor } from "./network";
+import {
+  FILTER_FIELD,
+  COMPARISON,
+  KAVITA_PERSON_ROLES,
+  KAVITA_PUBLICATION_STATUS,
+  SORT_FIELD,
+  type KavitaLibrary,
+  type KavitaMetadataItem,
+  type KavitaPerson,
+  type KavitaSearchMetadata,
+  type KavitaSeries,
+  type KavitaSeriesMetadata,
+} from "./models";
 import type KavitaConfig from "./pbconfig";
-import { apiGet, apiPost, imageUrl } from "./requests";
-import { defaultSortOptions, performSearch } from "./search";
-import { getOptions, isConfigured } from "./settings";
+import { apiGet, apiPost, imageUrl, isUnavailable, KavitaError } from "./requests";
+import {
+  defaultSortOptions,
+  exclusionStatements,
+  getExcludedLibraryIds,
+  performSearch,
+  seriesFilter,
+  seriesId,
+  unsupportedLibraryIds,
+} from "./search";
+import { getOptions, isConfigured, purgeRetiredSecrets } from "./settings";
 
-// Sorts chapters by volume then chapter number, keeping insertion order ties.
-type ChapterEntry = {
-  chapter: Chapter;
-  volume: number;
-  chapNum: number;
-  index: number;
-};
+// How many pages of nothing but hidden series to skip in one go.
+const MAX_HIDDEN_PAGES = 10;
 
-function sortChapters(a: ChapterEntry, b: ChapterEntry): number {
-  if (a.volume === b.volume) {
-    return a.chapNum === b.chapNum ? a.index - b.index : a.chapNum - b.chapNum;
-  }
-  // Volume 0 (specials / no-volume) sorts last.
-  return a.volume === 0 || b.volume === 0 ? b.volume - a.volume : a.volume - b.volume;
+// Kavita AgeRating: 9-11 are the mature ratings, 12-14 are adults only.
+function contentRatingFor(ageRating = 0): ContentRating {
+  if (ageRating >= 12) return ContentRating.ADULT;
+  return ageRating >= 9 ? ContentRating.MATURE : ContentRating.EVERYONE;
 }
 
-type KavitaVolume = {
-  name: string;
-  number: number;
-  chapters: KavitaChapter[];
-};
-type KavitaChapter = {
-  id: number;
-  number: string;
-  range: string;
-  titleName?: string;
-  isSpecial: boolean;
-  pages: number;
-  pagesRead: number;
-  releaseDate: string;
-  created: string;
-  lastReadingProgressUtc: string;
-};
-type KavitaLibrary = { id: number; name: string; type: number };
-type KavitaSeriesSummary = {
-  id?: number;
-  seriesId?: number;
-  name?: string;
-  seriesName?: string;
-  libraryId?: number;
-};
-type KavitaMetadataItem = { id: number; title: string };
-type KavitaPerson = { id: number; name: string; role: number };
+function plainText(html: string): string {
+  const text = html.replace(/<br\s*\/?>|<\/p>/gi, "\n").replace(/<[^>]+>/g, "");
+  return Application.decodeHTMLEntities(text).trim();
+}
 
 export class KavitaExtension implements ExtensionImpl<typeof KavitaConfig> {
   // Kavita reader/image page requests have no file extension, so they are not
@@ -86,13 +75,9 @@ export class KavitaExtension implements ExtensionImpl<typeof KavitaConfig> {
     ignoreImages: true,
   });
 
-  interceptor = new KavitaInterceptor("main");
-
-  cache = new CacheManager();
-
   async initialise(): Promise<void> {
+    purgeRetiredSecrets();
     this.mainRateLimiter.registerInterceptor();
-    this.interceptor.registerInterceptor();
   }
 
   async getSettingsForm(): Promise<Form> {
@@ -102,101 +87,99 @@ export class KavitaExtension implements ExtensionImpl<typeof KavitaConfig> {
   // ----- Discover -----
 
   async getDiscoverSections(): Promise<DiscoverSection[]> {
-    if (!isConfigured() || !(await isServerAvailable())) {
+    if (!isConfigured()) {
+      return [];
+    }
+
+    let libraries: KavitaLibrary[];
+    try {
+      libraries = await apiGet<KavitaLibrary[]>("/Library/libraries");
+    } catch (error) {
+      if (!isUnavailable(error)) throw error;
+      console.log(`Kavita home sections skipped: ${String(error)}`);
       return [];
     }
 
     const { showOnDeck, showRecentlyUpdated, showNewlyAdded, excludeUnsupportedLibrary } =
       getOptions();
-    const sections: DiscoverSection[] = [];
+    const excluded = excludeUnsupportedLibrary
+      ? unsupportedLibraryIds(libraries)
+      : new Set<number>();
+    const section = (id: string, title: string): DiscoverSection => ({
+      id,
+      title,
+      type: DiscoverSectionType.simpleCarousel,
+    });
 
-    if (showOnDeck) {
-      sections.push({
-        id: "ondeck",
-        title: "On Deck",
-        type: DiscoverSectionType.simpleCarousel,
-      });
-    }
-    if (showRecentlyUpdated) {
-      sections.push({
-        id: "recentlyupdated",
-        title: "Recently Updated",
-        type: DiscoverSectionType.simpleCarousel,
-      });
-    }
-    if (showNewlyAdded) {
-      sections.push({
-        id: "newlyadded",
-        title: "Newly Added",
-        type: DiscoverSectionType.simpleCarousel,
-      });
-    }
-
-    const libraries = await apiGet<KavitaLibrary[]>("/Library/libraries");
-    for (const library of libraries) {
-      // Book (2) and Light Novel (4) libraries are EPUB/text and cannot be
-      // rendered by Paperback's image reader, so hide them when requested.
-      if (excludeUnsupportedLibrary && (library.type === 2 || library.type === 4)) continue;
-      sections.push({
-        id: `library-${library.id}`,
-        title: library.name,
-        type: DiscoverSectionType.simpleCarousel,
-      });
-    }
-
-    return sections;
+    return [
+      ...(showOnDeck ? [section("ondeck", "On Deck")] : []),
+      ...(showRecentlyUpdated ? [section("recentlyupdated", "Recently Updated")] : []),
+      ...(showNewlyAdded ? [section("newlyadded", "Newly Added")] : []),
+      ...libraries
+        .filter((library) => !excluded.has(library.id))
+        .map((library) => section(`library-${library.id}`, library.name)),
+    ];
   }
 
   async getDiscoverSectionItems(
     section: DiscoverSection,
     metadata: { page: number } | undefined,
   ): Promise<PagedResults<DiscoverSectionItem>> {
-    const { pageSize } = getOptions();
-    const page = metadata?.page ?? 1;
+    const { pageSize, excludeUnsupportedLibrary } = getOptions();
+    // A library's own section holds nothing from any other library.
+    const excluded = section.id.startsWith("library-")
+      ? new Set<number>()
+      : await getExcludedLibraryIds(excludeUnsupportedLibrary);
+    const visible = (series: KavitaSeries[]) =>
+      series.filter((s) => !excluded.has(s.libraryId ?? -1));
+    let page = metadata?.page ?? 1;
 
-    let series: KavitaSeriesSummary[];
-    if (section.id === "ondeck") {
-      // On Deck, Recently Added and Recently Updated are POST endpoints in Kavita.
-      series = await apiPost<KavitaSeriesSummary[]>(
-        `/Series/on-deck?PageNumber=${page}&PageSize=${pageSize}`,
-        {},
-      );
-    } else if (section.id === "newlyadded") {
-      series = await apiPost<KavitaSeriesSummary[]>(
-        `/Series/recently-added-v2?PageNumber=${page}&PageSize=${pageSize}`,
-        {},
-      );
-    } else if (section.id === "recentlyupdated") {
-      // Not server paginated; fetch once and slice.
-      const all = await apiPost<KavitaSeriesSummary[]>("/Series/recently-updated-series", {});
-      series = all.slice((page - 1) * pageSize, page * pageSize);
-    } else {
-      // Library section.
-      const libraryId = parseInt(section.id.replace("library-", ""), 10);
-      series = await apiPost<KavitaSeriesSummary[]>(
-        `/Series/v2?PageNumber=${page}&PageSize=${pageSize}`,
-        {
-          statements: [{ comparison: 0, field: 19, value: `${libraryId}` }],
-          combination: 1,
-          sortOptions: { sortField: 1, isAscending: true },
-          limitTo: 0,
-        },
-      );
+    if (section.id === "recentlyupdated") {
+      // Kavita groups this list in a way that repeats series across its own
+      // pages, so fetch it whole and slice it here.
+      const all = visible(await apiPost<KavitaSeries[]>("/Series/recently-updated-series", {}));
+      return {
+        items: all.slice((page - 1) * pageSize, page * pageSize).map(discoverItem),
+        metadata: page * pageSize < all.length ? { page: page + 1 } : undefined,
+      };
     }
 
-    const items: DiscoverSectionItem[] = series.map((s) => {
-      const id = s.seriesId ?? s.id ?? 0;
-      return {
-        type: "simpleCarouselItem",
-        mangaId: `${id}`,
-        title: s.seriesName ?? s.name ?? "Unknown Title",
-        imageUrl: imageUrl(`/image/series-cover?seriesId=${id}`),
-      };
-    });
+    const fetchPage = () => {
+      const paging = `?PageNumber=${page}&PageSize=${pageSize}`;
+      // On Deck, Recently Added and the library listing are POST endpoints.
+      if (section.id === "ondeck") {
+        return apiPost<KavitaSeries[]>(`/Series/on-deck${paging}`, {});
+      }
+      if (section.id === "newlyadded") {
+        return apiPost<KavitaSeries[]>(
+          `/Series/recently-added-v2${paging}`,
+          seriesFilter(exclusionStatements(excluded)),
+        );
+      }
+      const libraryId = section.id.replace("library-", "");
+      return apiPost<KavitaSeries[]>(
+        `/Series/v2${paging}`,
+        seriesFilter(
+          [{ comparison: COMPARISON.equal, field: FILTER_FIELD.libraries, value: libraryId }],
+          { sortField: SORT_FIELD.sortName, isAscending: true },
+        ),
+      );
+    };
+
+    // Hidden series are removed here, so read on until there is something to
+    // show, within reason.
+    let series: KavitaSeries[];
+    let shown: KavitaSeries[];
+    let requests = 0;
+    do {
+      series = await fetchPage();
+      shown = visible(series);
+      page++;
+    } while (shown.length === 0 && series.length >= pageSize && ++requests < MAX_HIDDEN_PAGES);
 
     return {
-      items,
-      metadata: items.length < pageSize ? undefined : { page: page + 1 },
+      items: shown.map(discoverItem),
+      metadata: series.length < pageSize ? undefined : { page },
     };
   }
 
@@ -207,32 +190,44 @@ export class KavitaExtension implements ExtensionImpl<typeof KavitaConfig> {
   ): Promise<AdvancedSearchForm> {
     const selected = query.metadata?.includedTags ?? [];
 
-    const [genres, tags, people] = await Promise.all([
+    const [genres, tags, roles] = await Promise.all([
       apiGet<KavitaMetadataItem[]>("/Metadata/genres"),
       apiGet<KavitaMetadataItem[]>("/Metadata/tags"),
-      apiGet<KavitaPerson[]>("/Metadata/people"),
+      // Kavita only says who has a role when asked one role at a time.
+      Promise.all(
+        KAVITA_PERSON_ROLES.map(async ({ role, label }) => ({
+          role,
+          label,
+          people: await apiGet<KavitaPerson[]>(`/Metadata/people-by-role?role=${role}`),
+        })),
+      ),
     ]);
 
-    const genresSection: TagSection = {
-      id: "genres",
-      title: "Genres",
-      tags: genres.map((g) => ({ id: `genres-${g.id}`, title: g.title })),
-    };
-    const tagsSection: TagSection = {
-      id: "tags",
-      title: "Tags",
-      tags: tags.map((t) => ({ id: `tags-${t.id}`, title: t.title })),
-    };
-    const peopleSeen = new Set<string>();
-    const peopleTags: Tag[] = [];
-    for (const person of people) {
-      if (peopleSeen.has(person.name)) continue;
-      peopleSeen.add(person.name);
-      peopleTags.push({ id: `people-${person.role}.${person.id}`, title: person.name });
-    }
-    const peopleSection: TagSection = { id: "people", title: "People", tags: peopleTags };
+    const tagSection = (id: string, title: string, items: KavitaMetadataItem[]): TagSection => ({
+      id,
+      title,
+      tags: items.map((item) => ({ id: `${id}-${item.id}`, title: item.title })),
+    });
 
-    return new KavitaAdvancedSearchForm(genresSection, tagsSection, peopleSection, selected);
+    const appearances = new Map<number, number>();
+    for (const { people } of roles) {
+      for (const { id } of people) appearances.set(id, (appearances.get(id) ?? 0) + 1);
+    }
+    const peopleTags: Tag[] = roles.flatMap(({ role, label, people }) =>
+      people.map((person) => ({
+        id: `people-${role}.${person.id}`,
+        // Name the role only for people who have more than one.
+        title: (appearances.get(person.id) ?? 0) > 1 ? `${person.name} (${label})` : person.name,
+      })),
+    );
+    peopleTags.sort((a, b) => a.title.localeCompare(b.title));
+
+    return new KavitaAdvancedSearchForm(
+      tagSection("genres", "Genres", genres),
+      tagSection("tags", "Tags", tags),
+      { id: "people", title: "People", tags: peopleTags },
+      selected,
+    );
   }
 
   async getSortingOptions(): Promise<SortingOption[]> {
@@ -244,51 +239,43 @@ export class KavitaExtension implements ExtensionImpl<typeof KavitaConfig> {
     metadata?: KavitaSearchMetadata,
     sortingOption?: SortingOption,
   ): Promise<PagedResults<SearchResultItem>> {
-    void sortingOption;
-    return performSearch(query, metadata, this.cache);
+    return performSearch(query, metadata, sortingOption);
   }
 
   // ----- Manga details -----
 
   async getMangaDetails(mangaId: string): Promise<SourceManga> {
     const [series, meta] = await Promise.all([
-      apiGet<Record<string, unknown>>(`/Series/${mangaId}`),
-      apiGet<Record<string, unknown>>(`/Series/metadata?seriesId=${mangaId}`),
+      apiGet<KavitaSeries>(`/Series/${mangaId}`),
+      apiGet<KavitaSeriesMetadata>(`/Series/metadata?seriesId=${mangaId}`),
     ]);
 
-    const tagGroups: TagSection[] = [];
-    for (const group of ["genres", "tags"] as const) {
-      const raw = (meta[group] as KavitaMetadataItem[] | undefined) ?? [];
-      tagGroups.push({
-        id: group,
-        title: group === "genres" ? "Genres" : "Tags",
-        tags: raw.map((t) => ({ id: `${group}-${t.id}`, title: t.title })),
-      });
-    }
+    const tagGroups: TagSection[] = (["genres", "tags"] as const).map((group) => ({
+      id: group,
+      title: group === "genres" ? "Genres" : "Tags",
+      tags: (meta[group] ?? []).map((t) => ({ id: `${group}-${t.id}`, title: t.title })),
+    }));
 
-    const writers = ((meta.writers as KavitaPerson[] | undefined) ?? []).map((w) => w.name);
-    const pencillers = ((meta.pencillers as KavitaPerson[] | undefined) ?? []).map((p) => p.name);
-    const summary = (meta.summary as string | undefined) ?? "";
-    const status =
-      KAVITA_PUBLICATION_STATUS[(meta.publicationStatus as number | undefined) ?? -1] ?? "Unknown";
-
-    const name = (series.name as string | undefined) ?? "Unknown Title";
-    const originalName = series.originalName as string | undefined;
+    const name = series.name ?? "Unknown Title";
+    const otherNames = [series.localizedName, series.originalName].filter(
+      (title): title is string => !!title && title !== name,
+    );
+    const cover = imageUrl(`/image/series-cover?seriesId=${mangaId}`);
 
     return {
       mangaId,
       mangaInfo: {
-        thumbnailUrl: imageUrl(`/image/series-cover?seriesId=${mangaId}`),
-        synopsis: summary.replace(/<[^>]+>/g, "") || "No synopsis.",
+        thumbnailUrl: cover,
+        synopsis: plainText(meta.summary ?? "") || "No synopsis.",
         primaryTitle: name,
-        secondaryTitles: originalName && originalName !== name ? [originalName] : [],
-        contentRating: ContentRating.EVERYONE,
-        status,
-        author: writers.join(", "),
-        artist: pencillers.join(", "),
-        rating: series.userRating as number | undefined,
+        secondaryTitles: [...new Set(otherNames)],
+        contentRating: contentRatingFor(meta.ageRating),
+        status: KAVITA_PUBLICATION_STATUS[meta.publicationStatus ?? -1] ?? "Unknown",
+        author: (meta.writers ?? []).map((w) => w.name).join(", "),
+        artist: (meta.pencillers ?? []).map((p) => p.name).join(", "),
+        rating: series.userRating,
         tagGroups,
-        artworkUrls: [imageUrl(`/image/series-cover?seriesId=${mangaId}`)],
+        artworkUrls: [cover],
       },
     };
   }
@@ -298,148 +285,114 @@ export class KavitaExtension implements ExtensionImpl<typeof KavitaConfig> {
   async getChapters(sourceManga: SourceManga, sinceDate?: Date): Promise<Chapter[]> {
     void sinceDate;
     const volumes = await apiGet<KavitaVolume[]>(`/Series/volumes?seriesId=${sourceManga.mangaId}`);
-    return this.buildChapters(sourceManga, volumes);
-  }
-
-  // Builds the sorted chapter list from an already-fetched volume list.
-  private buildChapters(sourceManga: SourceManga, volumes: KavitaVolume[]): Chapter[] {
-    const regular: ChapterEntry[] = [];
-    const specials: ChapterEntry[] = [];
-
-    let index = 0;
-    let specialCounter = 1;
-    for (const volume of volumes) {
-      for (const c of volume.chapters) {
-        const isSpecial = c.isSpecial;
-        const chapNum =
-          c.number === "-100000" ? 1 : isSpecial ? specialCounter++ : parseFloat(c.number);
-        const volumeNumber = isSpecial || volume.name === "-100000" ? 0 : parseFloat(volume.name);
-
-        const trimmed = c.range.endsWith(".epub") ? c.range.slice(0, -5) : c.range.slice(0, -4);
-        const baseName =
-          c.number === c.range
-            ? (c.titleName ?? "")
-            : `${c.range.replace(`${c.number}-`, "")}${c.titleName ? ` - ${c.titleName}` : ""}`;
-        const title = isSpecial ? trimmed : baseName || undefined;
-
-        const chapter: Chapter = {
-          chapterId: `${c.id}`,
-          sourceManga,
-          langCode: "en",
-          chapNum: Number.isNaN(chapNum) ? 0 : chapNum,
-          title,
-          volume: volumeNumber,
-        };
-
-        const entry: ChapterEntry = {
-          chapter,
-          volume: volumeNumber,
-          chapNum: chapter.chapNum,
-          index: index++,
-        };
-        (isSpecial ? specials : regular).push(entry);
-      }
-    }
-
-    regular.sort(sortChapters);
-    return regular.concat(specials).map((entry, i) => ({ ...entry.chapter, sortingIndex: i }));
+    return buildChapterEntries(sourceManga, volumes).map((entry) => entry.chapter);
   }
 
   async getChapterDetails(chapter: Chapter): Promise<ChapterDetails> {
-    const info = await apiGet<{ pages: number }>(`/Series/chapter?chapterId=${chapter.chapterId}`);
-
-    const pages: string[] = [];
-    for (let i = 0; i < info.pages; i++) {
-      pages.push(
-        imageUrl(`/Reader/image?chapterId=${chapter.chapterId}&page=${i}&extractPdf=true`),
+    const info = await apiGet<{ pages?: number }>(`/Series/chapter?chapterId=${chapter.chapterId}`);
+    if (!info.pages) {
+      throw new KavitaError(
+        "Kavita reports no pages for this chapter. Try scanning the series on the server.",
       );
     }
 
     return {
       id: chapter.chapterId,
       mangaId: chapter.sourceManga.mangaId,
-      pages,
+      pages: Array.from({ length: info.pages }, (_, i) =>
+        imageUrl(`/Reader/image?chapterId=${chapter.chapterId}&page=${i}&extractPdf=true`),
+      ),
     };
   }
 
   // ----- Reading progress -----
 
   async getMangaProgress(sourceManga: SourceManga): Promise<MangaProgress | undefined> {
-    // Fetch volumes once and derive both the chapter list and read state.
     const volumes = await apiGet<KavitaVolume[]>(`/Series/volumes?seriesId=${sourceManga.mangaId}`);
-    const chapters = this.buildChapters(sourceManga, volumes);
-
-    // Map chapterId -> read state and timestamp.
-    const readState = new Map<string, { read: boolean; time: Date }>();
-    for (const volume of volumes) {
-      for (const c of volume.chapters) {
-        readState.set(`${c.id}`, {
-          read: c.pages > 0 && c.pagesRead === c.pages,
-          time: new Date(c.lastReadingProgressUtc),
-        });
-      }
-    }
-
-    let lastReadChapter: Chapter | undefined;
-    let lastReadTime: Date | undefined;
-    for (const chapter of chapters) {
-      const state = readState.get(chapter.chapterId);
-      if (state?.read) {
-        lastReadChapter = chapter;
-        lastReadTime = state.time;
-      } else {
-        break;
-      }
-    }
-
-    if (!lastReadChapter) {
+    const last = furthestRead(buildChapterEntries(sourceManga, volumes));
+    if (!last) {
       return undefined;
     }
-    return { sourceManga, lastReadChapter, lastReadTime };
+
+    return {
+      sourceManga,
+      lastReadChapter: last.chapter,
+      lastReadTime: kavitaDate(last.source.lastReadingProgressUtc, true),
+    };
   }
 
   async getMangaProgressManagementForm(sourceManga: SourceManga): Promise<Form> {
-    const series = await apiGet<Record<string, unknown>>(`/Series/${sourceManga.mangaId}`);
-    return new KavitaProgressManagementForm(sourceManga.mangaId, {
-      libraryId: `${(series.libraryId as number | undefined) ?? ""}`,
-      pagesRead: (series.pagesRead as number | undefined) ?? 0,
-      pages: (series.pages as number | undefined) ?? 0,
-      rating: (series.userRating as number | undefined) ?? 0,
-      review: (series.userReview as string | undefined) ?? "",
+    const { mangaId } = sourceManga;
+    const [series, review] = await Promise.all([
+      apiGet<KavitaSeries>(`/Series/${mangaId}`),
+      // The form still works if the review cannot be read.
+      ownReview(parseInt(mangaId, 10)).catch(() => ""),
+    ]);
+    return new KavitaProgressManagementForm(mangaId, {
+      title: series.name ?? "Unknown Title",
+      pagesRead: series.pagesRead ?? 0,
+      pages: series.pages ?? 0,
+      rating: series.userRating ?? 0,
+      review,
     });
   }
 
+  // Marks chapters read with one request per series.
   async processChapterReadActionQueue(
     actions: TrackedMangaChapterReadAction[],
   ): Promise<ChapterReadActionQueueProcessingResult> {
     const successfulItems: string[] = [];
     const failedItems: string[] = [];
 
+    const bySeries = new Map<string, TrackedMangaChapterReadAction[]>();
     for (const action of actions) {
+      const { mangaId } = action.sourceManga;
+      bySeries.set(mangaId, [...(bySeries.get(mangaId) ?? []), action]);
+    }
+
+    for (const [mangaId, group] of bySeries) {
+      const ids = group.map((action) => action.id);
       try {
-        const info = await apiGet<{
-          volumeId: number;
-          seriesId: number;
-          libraryId: number;
-          pages: number;
-        }>(`/Reader/chapter-info?chapterId=${action.chapterId}`);
-
-        await apiPost("/Reader/progress", {
-          volumeId: info.volumeId,
-          chapterId: parseInt(action.chapterId, 10),
-          pageNum: info.pages,
-          seriesId: info.seriesId,
-          libraryId: info.libraryId,
+        await apiPost("/Reader/mark-multiple-read", {
+          seriesId: parseInt(mangaId, 10),
+          volumeIds: [],
+          chapterIds: group.map((action) => parseInt(action.chapterId, 10)),
+          generateReadingSession: true,
         });
-
-        successfulItems.push(action.id);
+        successfulItems.push(...ids);
       } catch {
-        failedItems.push(action.id);
+        failedItems.push(...ids);
       }
     }
 
     return { successfulItems, failedItems };
   }
+}
+
+// The signed in user's review of a series. Kavita added /Review/my-series after
+// 0.9.0, so older servers are asked for all of the user's reviews instead.
+async function ownReview(seriesId: number): Promise<string> {
+  try {
+    const mine = await apiGet<{ review?: string }>(`/Review/my-series?seriesId=${seriesId}`);
+    return mine.review ?? "";
+  } catch (error) {
+    if (!(error instanceof KavitaError) || error.status !== 404) throw error;
+  }
+  const { id } = await apiGet<{ id: number }>("/Account");
+  const all = await apiGet<{ seriesId: number; chapterId?: number | null; body?: string }[]>(
+    `/Review/all?userId=${id}`,
+  );
+  return all.find((r) => r.seriesId === seriesId && !r.chapterId)?.body ?? "";
+}
+
+function discoverItem(series: KavitaSeries): DiscoverSectionItem {
+  const id = seriesId(series);
+  return {
+    type: "simpleCarouselItem",
+    mangaId: `${id}`,
+    title: series.seriesName ?? series.name ?? "Unknown Title",
+    imageUrl: imageUrl(`/image/series-cover?seriesId=${id}`),
+  };
 }
 
 export const Kavita = new KavitaExtension();
