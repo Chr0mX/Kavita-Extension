@@ -25,7 +25,7 @@ required token automatically, and re-authenticates transparently when it expires
 2. Add the GitHub Pages URL for this repository:
 
    ```
-   https://chr0mx.github.io/kavita-extension/0.9/stable
+   https://chr0mx.github.io/Kavita-Extension/0.9/stable
    ```
 
 3. Install the **Kavita** extension from the list.
@@ -61,7 +61,7 @@ Deployment is automated by `.github/workflows/bundle-deploy.yaml`:
   branch `gh-pages`, folder `/ (root)`.
 - The published registry is then available at
   `https://<user>.github.io/<repo>/<branch>` — for this repository,
-  `https://chr0mx.github.io/kavita-extension/0.9/stable`.
+  `https://chr0mx.github.io/Kavita-Extension/0.9/stable`.
 
 `conformance.yaml` runs type / lint / format checks on pull requests, and
 `test.yaml` runs the extension test suite.
