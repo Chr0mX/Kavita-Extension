@@ -7,12 +7,12 @@ on:
     types:
       - completed
   schedule:
-    - cron: "0 * * * *"
+    - cron: "23 5 * * 1" # Mondays
   pull_request:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: ${{ github.ref }}-${{ github.workflow }}
